@@ -36,3 +36,8 @@ allow system_server su memfd_file {getattr read write map execute}
 
 # The injected library's JIT cache is labelled after its creator: system_server_tmpfs here.
 allow system_server system_server_tmpfs file {getattr read write map execute}
+
+# The native-app zygote creates a private mount namespace and detaches module bind mounts
+# from that copy before it forks child zygotes. Only propagation setup and unmount are needed.
+allow zygote_next rootfs dir mounton
+allow zygote_next labeledfs filesystem unmount
