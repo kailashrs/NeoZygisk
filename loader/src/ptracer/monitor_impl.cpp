@@ -13,6 +13,7 @@
 #include "files.hpp"
 #include "logging.hpp"
 #include "monitor.hpp"
+#include "native_zygote.hpp"
 #include "utils.hpp"
 
 // --- AppMonitor Method Implementations ---
@@ -492,7 +493,7 @@ void AppMonitor::SigChldHandler::handleChildEvent(int pid, int &status) {
     // Otherwise, treat it as a newly discovered process.
     if (process_.count(pid)) {
         handleTracedProcess(pid, status);
-    } else {
+    } else if (WIFSTOPPED(status)) {
         handleNewProcess(pid);
     }
 }
@@ -662,23 +663,43 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
             break;
         }
 
-        if (program != monitor_.get_abi_manager().program_path_) {
-            break;  // Irrelevant program, exit block and return false.
-        }
-
-        const char *tracer = monitor_.get_abi_manager().check_and_prepare_injection();
-        if (tracer == nullptr) {
-            LOGE("failed to prepare injector for target %d", pid);
-            break;
+        // The native service needs only a private mount tree before its first fork.
+        // It has no ART lifecycle and must not affect the ABI daemon or crash counter.
+        const bool native = program == native_zygote::program;
+        const char *tracer = nullptr;
+        if (native) {
+            if (native_zygote::identify(pid) != native_zygote::Role::Server) break;
+        } else {
+            if (program != monitor_.get_abi_manager().program_path_) break;
+            tracer = monitor_.get_abi_manager().check_and_prepare_injection();
+            if (tracer == nullptr) {
+                LOGE("failed to prepare injector for target %d", pid);
+                break;
+            }
         }
 
         // --- Zygote Handover Sequence ---
         LOGV("intercepted target zygote %d, halting for injector hand-off", pid);
 
         // Force the process into a standard SIGSTOP state.
-        kill(pid, SIGSTOP);
-        ptrace(PTRACE_CONT, pid, 0, 0);
-        waitpid(pid, &status, __WALL);
+        if (kill(pid, SIGSTOP) == -1) {
+            PLOGE("stop target %d", pid);
+            break;
+        }
+        if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
+            PLOGE("continue target %d", pid);
+            kill(pid, SIGCONT);
+            break;
+        }
+        pid_t stopped;
+        do {
+            stopped = waitpid(pid, &status, __WALL);
+        } while (stopped == -1 && errno == EINTR);
+        if (stopped == -1) {
+            PLOGE("wait for target %d", pid);
+            kill(pid, SIGCONT);
+            break;
+        }
 
         if (stopped_with(status, SIGSTOP, 0)) {
             LOGV("target %d halted, detaching monitor to allow injector seize", pid);
@@ -686,11 +707,15 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
             // Detach, but leave the process frozen (SIGSTOP) for the injector daemon.
             if (ptrace(PTRACE_DETACH, pid, 0, SIGSTOP) == -1) {
                 PLOGE("detach target %d", pid);
+                kill(pid, SIGCONT);
+                break;
             }
 
-            // Fork and execute the external injector daemon.
-            auto p = fork_dont_care();
+            // A native worker exits after the namespace transition. Reap it via
+            // SIGCHLD without putting a stopped child through a second fork.
+            auto p = native ? fork() : fork_dont_care();
             if (p == 0) {
+                if (native) _exit(native_zygote::isolate(pid, true) ? 0 : 1);
                 execl(tracer, basename(tracer), "trace", std::to_string(pid).c_str(), "--spawn",
                       nullptr);
                 PLOGE("execute injector daemon");
@@ -706,6 +731,7 @@ bool AppMonitor::SigChldHandler::handleExecEvent(int pid, int &status) {
 
             handled = true;
         } else {
+            if (WIFSTOPPED(status)) kill(pid, SIGCONT);
             LOGE("target %d failed to enter SIGSTOP, status: %s", pid,
                  parse_status(status).c_str());
         }

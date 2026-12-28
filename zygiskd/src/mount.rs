@@ -112,20 +112,19 @@ impl MountNamespaceManager {
             0 => {
                 // --- Child Process ---
                 drop(pipe_reader); // Close the side of the pipe we don't use.
-                switch_mount_namespace(pid).unwrap();
-
-                if namespace_type == MountNamespace::Clean {
-                    // Create a new, private mount namespace for ourselves.
-                    unsafe {
-                        rustix_thread::unshare_unsafe(rustix_thread::UnshareFlags::NEWNS).unwrap();
-                    }
-                    // Unmount all root and module mounts.
-                    Self::clean_mount_namespace().unwrap();
+                let setup = switch_mount_namespace(pid).and_then(|()| match namespace_type {
+                    MountNamespace::Clean => Self::clean_mount_namespace(),
+                    MountNamespace::Root => Ok(()),
+                });
+                if let Err(e) = setup {
+                    error!("Failed to prepare {namespace_type:?} mount namespace: {e}");
+                    // EOF tells the parent to reap us without caching this namespace.
+                    unsafe { libc::_exit(1) }
                 }
 
-                // Signal to the parent that setup is complete.
-                let sig: [u8; 1] = [0];
-                rustix::io::write(pipe_writer, &sig).unwrap();
+                if !matches!(rustix::io::write(pipe_writer, &[0u8]), Ok(1)) {
+                    unsafe { libc::_exit(1) }
+                }
 
                 // Wait indefinitely. The parent will kill us after it has the FD.
                 loop {
@@ -136,30 +135,23 @@ impl MountNamespaceManager {
                 // --- Parent Process ---
                 drop(pipe_writer);
 
-                // Wait for the signal from the child. A short read means the child died
-                // before signalling, so its namespace is not ready and /proc/<pid>/ns/mnt
-                // would be gone by the time we opened it.
-                let mut buf: [u8; 1] = [0];
-                if rustix::io::read(pipe_reader, &mut buf)? == 0 {
-                    unsafe {
-                        libc::waitpid(child_pid, std::ptr::null_mut(), 0);
+                // Reap the helper even if the pipe read or namespace open fails.
+                // Never open a namespace until setup has explicitly succeeded.
+                let ns_file = (|| -> Result<fs::File> {
+                    let mut buf = [0u8; 1];
+                    if rustix::io::read(pipe_reader, &mut buf)? != 1 {
+                        bail!("child {child_pid} exited before setting up the mount namespace");
                     }
-                    bail!(
-                        "child {} exited before setting up the mount namespace",
-                        child_pid
-                    );
-                }
-                trace!("Child {} finished setting up mount namespace.", child_pid);
-
-                let ns_path = format!("/proc/{}/ns/mnt", child_pid);
-                let ns_file = fs::File::open(&ns_path)?;
-
-                // We have the FD, we can now terminate the child process.
+                    Ok(fs::File::open(format!("/proc/{child_pid}/ns/mnt"))?)
+                })();
                 unsafe {
                     libc::kill(child_pid, libc::SIGKILL);
-                    libc::waitpid(child_pid, std::ptr::null_mut(), 0);
+                    while libc::waitpid(child_pid, std::ptr::null_mut(), 0) == -1
+                        && Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                    }
                 }
-
+                let ns_file = ns_file?;
                 let raw_fd = ns_file.as_raw_fd();
                 ns_fd_cell
                     .set(ns_file.into())
@@ -172,8 +164,24 @@ impl MountNamespaceManager {
         }
     }
 
-    /// Unmounts filesystems related to root solutions from the current mount namespace.
+    /// Isolates the cache helper before unmounting anything in its copy.
     fn clean_mount_namespace() -> Result<()> {
+        // NEWNS copies shared peer groups. Break propagation on every submount
+        // before any detach can reach the source namespace or its peers.
+        unsafe {
+            rustix_thread::unshare_unsafe(rustix_thread::UnshareFlags::NEWNS)?;
+            if libc::mount(
+                std::ptr::null(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            ) == -1
+            {
+                return Err(Error::last_os_error().into());
+            }
+        }
+
         let mount_infos = Process::myself()?.mountinfo()?;
         let mut unmount_targets: Vec<MountInfo> = Vec::new();
 
@@ -215,13 +223,29 @@ impl MountNamespaceManager {
         for target in unmount_targets {
             let path = target.mount_point.to_str().unwrap_or("");
             debug!("Unmounting {} (mnt_id: {})", path, target.mnt_id);
-            if let Ok(path_cstr) = CString::new(path.to_string()) {
-                unsafe {
-                    if libc::umount2(path_cstr.as_ptr(), libc::MNT_DETACH) == -1 {
-                        error!("Failed to unmount {}: {}", path, Error::last_os_error());
-                    }
+            let Ok(path_cstr) = CString::new(path.to_string()) else {
+                bail!("mount point contains NUL: {path}");
+            };
+            unsafe {
+                if libc::umount2(path_cstr.as_ptr(), libc::MNT_DETACH) == -1 {
+                    let err = Error::last_os_error();
+                    error!("Failed to unmount {}: {}", path, err);
+                    bail!("failed to unmount {}: {}", path, err);
                 }
             }
+        }
+
+        let remaining = Process::myself()?.mountinfo()?;
+        let ksu_source = ksu_module_source.as_deref();
+        if remaining.iter().any(|info| {
+            let path = info.mount_point.to_str().unwrap_or("");
+            let source = info.mount_source.as_deref();
+            info.root.starts_with("/adb/modules")
+                || path.starts_with("/data/adb/modules")
+                || root_source.is_some_and(|root| source == Some(root))
+                || ksu_source.is_some_and(|ksu| source == Some(ksu))
+        }) {
+            bail!("clean mount namespace still contains module mounts");
         }
         Ok(())
     }

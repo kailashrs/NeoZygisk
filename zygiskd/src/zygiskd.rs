@@ -203,12 +203,14 @@ fn handle_connection(mut stream: UnixStream, context: Arc<AppContext>) -> Result
         // These actions are lightweight and handled synchronously.
         DaemonSocketAction::CacheMountNamespace => {
             let pid = stream.read_u32()? as i32;
-            context
+            // Keep the original namespace available even if private setup was denied.
+            let clean = context
                 .mount_manager
-                .save_mount_namespace(pid, MountNamespace::Clean)?;
+                .save_mount_namespace(pid, MountNamespace::Clean);
             context
                 .mount_manager
                 .save_mount_namespace(pid, MountNamespace::Root)?;
+            clean?;
         }
         DaemonSocketAction::PingHeartbeat => {
             // Name the process this answers for. The controller cannot work it out from the

@@ -78,6 +78,11 @@ enum class RearmResult : uint8_t {
     /// A zygote carries our library with no hooks, which we answer with a restart rather
     /// than injecting over a mapping that is already there.
     NeedsRestart,
+    // Appended to preserve the wire values above. Neither implies a hook or
+    // calls for an ART restart.
+    // A private propagation tree can still contain inherited bind mounts.
+    NativeIsolated,
+    NativeIncomplete,
 };
 
 inline const char *name_of(RearmResult result) {
@@ -90,11 +95,23 @@ inline const char *name_of(RearmResult result) {
         return "already hooked";
     case RearmResult::Injecting:
         return "injecting";
+    case RearmResult::NativeIsolated:
+        return "native zygote mount namespace isolated";
+    case RearmResult::NativeIncomplete:
+        return "native mount isolation incomplete";
     case RearmResult::NeedsRestart:
         return "needs restart";
     default:
         return "failed";
     }
+}
+
+// Preserve ART recovery even if native isolation also failed. A native failure
+// alone must never stop the monitor or request a restart of the Java zygote.
+inline RearmResult combine_rearm(RearmResult art, RearmResult native) {
+    if (art == RearmResult::Failed || art == RearmResult::NeedsRestart) return art;
+    if (native == RearmResult::NativeIncomplete || art == RearmResult::NoZygote) return native;
+    return art;
 }
 
 /// Sends one command to the running monitor, retrying briefly. Returns false when no

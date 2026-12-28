@@ -147,7 +147,7 @@ RearmResult send_rearm_command(bool ignore_disable) {
         uint8_t answer = 0;
         auto nread = recv(sockfd, &answer, sizeof(answer), 0);
         if (nread == static_cast<ssize_t>(sizeof(answer)) &&
-            answer <= static_cast<uint8_t>(RearmResult::NeedsRestart)) {
+            answer <= static_cast<uint8_t>(RearmResult::NativeIncomplete)) {
             result = static_cast<RearmResult>(answer);
         } else if (nread == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             fprintf(stderr, "error: the monitor took the rearm but did not answer in %ds\n",
@@ -370,7 +370,7 @@ static int handle_ctl(int argc, char **argv) {
             return EXIT_FAILURE;
         }
         printf("rearm done: %s\n", name_of(result));
-        return EXIT_SUCCESS;
+        return result == RearmResult::NativeIncomplete ? EXIT_FAILURE : EXIT_SUCCESS;
     }
 
     Command cmd;

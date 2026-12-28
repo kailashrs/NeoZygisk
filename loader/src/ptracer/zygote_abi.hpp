@@ -40,6 +40,7 @@ public:
     const std::string program_path_;
 
 private:
+    RearmResult rearm_art(bool ignore_disable);
     bool is_in_crash_loop();
 
     /// Starts this ABI's daemon if no live one is recorded. The started flag reports whether

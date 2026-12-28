@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <csignal>
 #include <cstring>
 #include <iterator>
@@ -14,6 +15,7 @@
 #include "daemon.hpp"
 #include "logging.hpp"
 #include "monitor.hpp"
+#include "native_zygote.hpp"
 #include "utils.hpp"
 
 namespace {
@@ -200,7 +202,57 @@ bool ZygoteAbiManager::attach_running(pid_t pid, const char* mode_flag, const ch
     }
 }
 
+// Repair existing fork parents only. A child that was already alive when its
+// server unshared keeps its old namespace. Scan again after the server transition
+// so a fork concurrent with the first scan is either found or inherits isolation.
+static RearmResult rearm_native() {
+    using namespace native_zygote;
+    using namespace std::chrono;
+    // The monitor also handles init events. Bound the entire sweep, even with
+    // many live child zygotes, and leave time for normal ART rearm.
+    const auto deadline = steady_clock::now() + seconds(2);
+    bool found = false, complete = true;
+    auto candidates = find_processes_by_exe(program);
+    if (candidates.empty()) return RearmResult::NoZygote;
+    for (auto role : {Role::Server, Role::Child}) {
+        if (role == Role::Child) candidates = find_processes_by_exe(program);
+        for (auto pid : candidates) {
+            if (identify(pid) != role) continue;
+            found = true;
+            if (isolated(pid)) continue;
+            if (injection_in_flight(pid) || !can_unshare(pid)) {
+                LOGW("native zygote busy or unable to unshare, skipping");
+                complete = false;
+                continue;
+            }
+            const auto remaining = duration_cast<milliseconds>(deadline - steady_clock::now());
+            if (remaining.count() <= 0) return RearmResult::NativeIncomplete;
+            auto worker = fork();
+            if (worker == 0) _exit(isolate(pid, false) ? 0 : 1);
+            if (worker < 0) {
+                PLOGE("fork native namespace worker");
+                complete = false;
+                continue;
+            }
+            const int status = wait_bounded(worker, static_cast<int>(remaining.count()));
+            if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                complete = false;
+            }
+        }
+    }
+    if (!found) return RearmResult::NoZygote;
+    return complete ? RearmResult::NativeIsolated : RearmResult::NativeIncomplete;
+}
+
 RearmResult ZygoteAbiManager::rearm(bool ignore_disable) {
+    // Evaluate the ART path first so a pending injection confirmation is
+    // observed before any native sweep consumes monitor time.
+    const auto art = rearm_art(ignore_disable);
+    const auto native = rearm_native();
+    return combine_rearm(art, native);
+}
+
+RearmResult ZygoteAbiManager::rearm_art(bool ignore_disable) {
     // Every app process is a forked zygote that never execs, so the whole running system
     // reports this same executable: a zygote is one that init started and that argv says is
     // one. Parentage alone would also admit a daemon that backgrounded itself out of a boot

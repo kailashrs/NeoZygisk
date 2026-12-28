@@ -546,9 +546,10 @@ void ZygiskContext::nativeForkAndSpecialize_pre() {
     if (!g_hook->zygote_unmounted && g_hook->zygote_traces.size() == 0) {
         info_flags = zygiskd::GetProcessFlags(args.app->uid);
 
-        g_hook->zygote_traces = check_zygote_traces(info_flags);
+        bool private_mounts = false;
+        g_hook->zygote_traces = check_zygote_traces(info_flags, private_mounts);
 
-        if (!abort_zygote_unmount(g_hook->zygote_traces, info_flags)) {
+        if (private_mounts && !abort_zygote_unmount(g_hook->zygote_traces, info_flags)) {
             auto removal_predicate = [](const mount_info &trace) {
                 LOGV("unmounting %s (mnt_id: %u)", trace.target.c_str(), trace.id);
                 if (umount2(trace.target.c_str(), MNT_DETACH) == 0) {

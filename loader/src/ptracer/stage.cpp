@@ -19,6 +19,7 @@
 #include "daemon.hpp"
 #include "logging.hpp"
 #include "main.hpp"
+#include "native_zygote.hpp"
 #include "utils.hpp"
 
 /**
@@ -588,7 +589,7 @@ int post_fs_data(const StageOptions &options) {
 /// this before zygote exists, where the monitor seized on init does the work, so it is a
 /// no-op that holds up neither the stage nor the boot.
 int arm_running_system(const StageOptions &options) {
-    if (find_zygotes().empty()) return EXIT_SUCCESS;
+    if (find_zygotes().empty() && !native_zygote::present()) return EXIT_SUCCESS;
 
     SAY("system already running, arming NeoZygisk");
     switch (arm(options.ignore_disable)) {
@@ -601,6 +602,12 @@ int arm_running_system(const StageOptions &options) {
     case RearmResult::Injecting:
         SAY("the monitor is injecting the zygote it caught on init, nothing to add");
         return EXIT_SUCCESS;
+    case RearmResult::NativeIsolated:
+        SAY("native zygote mount namespace isolated");
+        return EXIT_SUCCESS;
+    case RearmResult::NativeIncomplete:
+        ERR("could not verify native zygote mount isolation, leaving services running");
+        return EXIT_FAILURE;
     case RearmResult::NoZygote:
         return EXIT_SUCCESS;
     case RearmResult::NeedsRestart:

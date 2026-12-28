@@ -412,7 +412,10 @@ uintptr_t remote_call(int pid, struct user_regs_struct &regs, uintptr_t func_add
         return 0;
     }
 
-    ptrace(PTRACE_CONT, pid, 0, 0);
+    if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
+        PLOGE("remote_call: continue pid %d", pid);
+        return 0;  // Still stopped. Let the caller restore the saved registers.
+    }
     int status;
     wait_for_trace(pid, &status, __WALL);  // wait_for_trace handles intermediate stops
 

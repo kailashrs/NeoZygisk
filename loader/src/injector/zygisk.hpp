@@ -4,6 +4,7 @@
 #include <sys/types.h>
 
 #include <string>
+#include <vector>
 
 struct mount_info {
     unsigned int id;
@@ -36,4 +37,4 @@ void send_seccomp_event_if_needed();
 
 void trigger_zygote_hooks();
 
-std::vector<mount_info> check_zygote_traces(uint32_t info_flags);
+std::vector<mount_info> check_zygote_traces(uint32_t info_flags, bool &private_mounts);

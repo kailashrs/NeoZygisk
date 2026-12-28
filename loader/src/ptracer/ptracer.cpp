@@ -2,9 +2,11 @@
 #include <elf.h>
 #include <fcntl.h>
 #include <link.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/auxv.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -23,6 +25,7 @@
 #include "logging.hpp"
 #include "main.hpp"
 #include "misc.hpp"
+#include "native_zygote.hpp"
 #include "utils.hpp"
 
 /**
@@ -183,41 +186,9 @@ static bool execute_remote_injection(int pid, struct user_regs_struct &regs, con
     return true;
 }
 
-/**
- * @brief Injects a shared library into a running process at its main entry point.
- *
- * This function orchestrates the core injection logic. It attaches to the target process,
- * intercepts its execution just before the first instruction, and uses this opportunity
- * to load a shared library (`libzygisk.so`) into the process's address space.
- *
- * The strategy is as follows:
- * 1.  **Parse Kernel Argument Block**: Read the process's stack to find the location of program
- *     arguments, environment variables, and the ELF Auxiliary Vector (auxv).
- * 2.  **Find Entry Point**: From the auxv, extract the `AT_ENTRY` value, which is the memory
- *     address of the program's first executable instruction. The dynamic linker has already
- *     run at this stage, making libraries like `libdl.so` available.
- * 3.  **Hijack Execution**: Overwrite the `AT_ENTRY` value in the process's memory with a
- *     deliberately invalid address. When the process is resumed, it will immediately trigger a
- *     segmentation fault (`SIGSEGV`), which we, as the tracer, can catch. This is a reliable
- *     way to pause the process at the perfect moment.
- * 4.  **execute_remote_injection**: Once the process is paused, we restore the original entry
- * point. We then use `ptrace` to execute functions within the target process's context.
- *     - Remotely call `dlopen()` to load our library.
- *     - Remotely call `dlsym()` to find the address of our library's `entry` function.
- *     - Remotely call our `entry` function to initialize NeoZygisk.
- * 5.  **Restore State**: After injection, restore all CPU registers, which allows the original
- *     entry point to be called when the process is fully resumed.
- *
- * @param pid The Process ID of the target (e.g., Zygote).
- * @param lib_path The absolute path to the shared library to be injected.
- * @return True on successful injection, false otherwise.
- */
-bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *hooked) {
-    LOGI("starting early library injection for pid %d, library %s", pid, lib_path);
-
-    // Backup of the target's registers, to be restored before detaching.
-    struct user_regs_struct regs{}, backup{};
-    auto map = MapInfo::Scan(std::to_string(pid));
+// Stop after the dynamic linker has initialized libc, before the program runs.
+// Return the registers needed to resume at the original entry even on setup failure.
+static bool stop_at_entry(int pid, struct user_regs_struct &regs) {
     if (!get_regs(pid, regs)) {
         LOGE("failed to get registers for pid %d, injection aborted", pid);
         return false;
@@ -232,7 +203,7 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
     auto sp = static_cast<uintptr_t>(regs.REG_SP);
 
     int argc;
-    read_proc(pid, sp, &argc, sizeof(argc));
+    if (read_proc(pid, sp, &argc, sizeof(argc)) != sizeof(argc) || argc < 0) return false;
 
     auto argv = reinterpret_cast<char **>(sp + sizeof(uintptr_t));
     auto envp = argv + argc + 1;
@@ -242,7 +213,7 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
     auto p = envp;
     while (true) {
         uintptr_t val;
-        read_proc(pid, (uintptr_t) p, &val, sizeof(val));
+        if (read_proc(pid, (uintptr_t) p, &val, sizeof(val)) != sizeof(val)) return false;
         if (val != 0) {
             p++;
         } else {
@@ -260,7 +231,7 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
     auto v = auxv;
     while (true) {
         ElfW(auxv_t) buf;
-        read_proc(pid, (uintptr_t) v, &buf, sizeof(buf));
+        if (read_proc(pid, (uintptr_t) v, &buf, sizeof(buf)) != sizeof(buf)) return false;
         if (buf.a_type == AT_NULL) {
             break;  // End of auxiliary vector.
         }
@@ -285,7 +256,13 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
     LOGV("hijacking entry point to intercept execution");
     // For arm32 compatibility, we set the last bit to the same as the entry address.
     uintptr_t break_addr = (-0x05ec1cff & ~1) | (entry_addr & 1);  // An arbitrary invalid address.
-    if (!write_proc(pid, addr_of_entry_addr, &break_addr, sizeof(break_addr))) {
+    auto restore_entry = [&] {
+        return write_proc(pid, addr_of_entry_addr, &entry_addr, sizeof(entry_addr)) ==
+               sizeof(entry_addr);
+    };
+    if (write_proc(pid, addr_of_entry_addr, &break_addr, sizeof(break_addr)) !=
+        sizeof(break_addr)) {
+        restore_entry();
         LOGE("failed to write hijack address to pid %d, injection aborted", pid);
         return false;
     }
@@ -296,6 +273,7 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
         // Resume execution. We pass 0 to signal to suppress any pending SIGSTOPs.
         if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
             PLOGE("ptrace(PTRACE_CONT) failed");
+            restore_entry();
             return false;
         }
 
@@ -319,12 +297,14 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
                 continue;
             } else {
                 // ERROR: Unexpected signal (e.g., SIGILL, SIGBUS). Abort.
+                restore_entry();
                 LOGE("process stopped for unexpected signal %s (%d)", sigabbrev_np(sig), sig);
                 return false;
             }
         }
     }
 
+    const bool restored = restore_entry();
     // Verify we are truly at the trap
     if (!get_regs(pid, regs)) {
         LOGE("failed to get registers after SIGSEGV for pid %d", pid);
@@ -339,46 +319,16 @@ bool inject_before_start(int pid, const char *lib_path, TraceMode mode, bool *ho
 
     LOGI("successfully intercepted process %d at its entry point", pid);
 
-    // --- Step 4: Remote Code Execution ---
-    // First, restore the original entry point in memory.
-    if (!write_proc(pid, addr_of_entry_addr, &entry_addr, sizeof(entry_addr))) {
-        LOGE("FATAL: failed to restore original entry point, process %d will not recover", pid);
+    regs.REG_IP = (long) entry_addr;
+    if (!restored) {
+        LOGE("failed to restore auxiliary vector for pid %d", pid);
+        set_regs(pid, regs);
         return false;
     }
-
-    // Backup the current registers before we start making remote calls.
-    // It is vital we keep the original PSTATE intact in the backup, so
-    // the original executable can securely validate its own BTI pad upon final resume.
-    memcpy(&backup, &regs, sizeof(regs));
-
-    if (!execute_remote_injection(pid, regs, lib_path, mode, hooked)) {
-        return false;
-    }
-
-    // --- Step 5: Restore State ---
-    // Set the instruction pointer back to the original entry address and restore all registers.
-    backup.REG_IP = (long) entry_addr;
-    LOGI("injection complete, restoring registers before resuming normal execution");
-    if (!set_regs(pid, backup)) {
-        LOGE("failed to restore original registers for pid %d", pid);
-        return false;
-    }
-
     return true;
 }
 
-bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hooked) {
-    LOGI("starting late library injection for pid %d, library %s", pid, lib_path);
-
-    struct user_regs_struct regs{}, backup{};
-    if (!get_regs(pid, regs)) {
-        LOGE("failed to get registers for pid %d, injection aborted", pid);
-        return false;
-    }
-
-    // Backup current registers (this includes the current Instruction Pointer).
-    memcpy(&backup, &regs, sizeof(regs));
-
+static void prepare_live_call(struct user_regs_struct &regs) {
     // The process was interrupted and is likely sleeping inside a syscall.
     // If we simply change REG_IP and continue, the kernel's syscall restart logic
     // will kick in and decrement the instruction pointer by 2 (x86) or 4 (ARM),
@@ -396,8 +346,14 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hoo
 #elif defined(__aarch64__)
     regs.regs[0] = 0;  // Clear x0 to prevent -ERESTARTSYS match in kernel
 #endif
+}
 
-    // Execute the shared remote injection logic
+static bool run_injector(int pid, const char *lib_path, TraceMode mode, bool *hooked) {
+    const bool live = mode == TraceMode::STANDALONE || mode == TraceMode::SYSTEM_SERVER;
+    struct user_regs_struct backup{};
+    if (!(live ? get_regs(pid, backup) : stop_at_entry(pid, backup))) return false;
+    auto regs = backup;
+    if (live) prepare_live_call(regs);
     bool success = execute_remote_injection(pid, regs, lib_path, mode, hooked);
 
     // Restore State directly, whether or not the injection worked: the target is running
@@ -420,11 +376,159 @@ bool inject_after_start(int pid, const char *lib_path, TraceMode mode, bool *hoo
 // Common wait routine to avoid repetition.
 // Returns false if wait failed or process died unexpectedly.
 static bool wait_for_process(int pid, int *status) {
-    if (waitpid(pid, status, __WALL) < 0) {
+    while (waitpid(pid, status, __WALL) < 0) {
+        if (errno == EINTR) continue;
         PLOGE("waitpid on pid %d", pid);
         return false;
     }
     return true;
+}
+
+// Only the calling thread can unshare its mount namespace. Use the existing
+// stopped-process support for these libc calls: unshare a private mount tree,
+// detach the init-only bind mounts inside that copy, then verify the result.
+// No library loading, app hooks, daemon, or change to the tracee's security policy.
+static bool make_private(pid_t pid, struct user_regs_struct regs) {
+    const auto local = MapInfo::Scan();
+    const auto remote = MapInfo::Scan(std::to_string(pid));
+    const auto ret = (uintptr_t) find_module_return_addr(remote, "/libc.so");
+    const auto unshare_fn = (uintptr_t) find_func_addr(local, remote, "libc.so", "unshare");
+    const auto mount_fn = (uintptr_t) find_func_addr(local, remote, "libc.so", "mount");
+    const auto umount_fn = (uintptr_t) find_func_addr(local, remote, "libc.so", "umount2");
+    if (!ret || !unshare_fn || !mount_fn || !umount_fn) return false;
+
+    const auto ns = "/proc/" + std::to_string(pid) + "/ns/mnt";
+    struct stat before{}, after{}, init{};
+    if (stat(ns.c_str(), &before) || stat("/proc/1/ns/mnt", &init)) return false;
+#if defined(__aarch64__)
+    regs.pstate &= ~(3ULL << 10);
+#elif defined(__x86_64__)
+    // Leave the interrupted thread's ABI red zone untouched.
+    align_stack(regs, 128);
+#endif
+    const auto root = push_string(pid, regs, "/");
+    if (!root) return false;
+    bool returned = false;
+    std::vector<long> args{CLONE_NEWNS};
+    const auto result = remote_call(pid, regs, unshare_fn, ret, args, &returned);
+    if (!returned || static_cast<int>(result) != 0) return false;
+
+    // A fresh copy can still propagate to init. Require independent kernel
+    // evidence of the transition before touching propagation, even on success.
+    if (stat(ns.c_str(), &after) ||
+        (before.st_dev == after.st_dev && before.st_ino == after.st_ino) ||
+        (init.st_dev == after.st_dev && init.st_ino == after.st_ino)) {
+        return false;
+    }
+    args = {0, static_cast<long>(root), 0, MS_REC | MS_PRIVATE, 0};
+    const auto changed = remote_call(pid, regs, mount_fn, ret, args, &returned);
+    if (!returned || static_cast<int>(changed) != 0) return false;
+
+    // Re-read after every detach: deepest targets come first, and a path that
+    // became covered or ambiguous stops further removal.
+    for (;;) {
+        const auto targets = native_zygote::detach_targets(pid);
+        if (targets.empty()) break;
+        const auto &target = targets.front();
+        const auto path = push_string(pid, regs, target.path.c_str());
+        if (!path) return false;
+        args = {static_cast<long>(path), MNT_DETACH};
+        const auto removed = remote_call(pid, regs, umount_fn, ret, args, &returned);
+        if (!returned || static_cast<int>(removed) != 0) {
+            LOGW("native zygote umount failed for %s: %d", target.path.c_str(),
+                 static_cast<int>(removed));
+            return false;
+        }
+    }
+    return native_zygote::isolated(pid);
+}
+
+static bool isolate_stopped(pid_t pid, bool at_exec) {
+    using namespace native_zygote;
+    const auto role = identify(pid);
+    if (role == Role::Other || (at_exec && role != Role::Server)) return false;
+    if (isolated(pid)) return true;
+    if (!can_unshare(pid)) {
+        LOGW("native zygote cannot safely unshare its mount namespace");
+        return false;
+    }
+
+    struct user_regs_struct backup{};
+    if (!(at_exec ? stop_at_entry(pid, backup) : get_regs(pid, backup))) return false;
+    auto regs = backup;
+    if (!at_exec) prepare_live_call(regs);
+    // Constructors have run by the entry stop. Recheck before splitting a
+    // thread group or invoking a syscall that a newly installed filter denies.
+    const bool success = (!at_exec || can_unshare(pid)) && make_private(pid, regs);
+    return set_regs(pid, backup) && success;
+}
+
+// Run in a short-lived worker. The monitor parks only a newly exec'd server.
+// Live attach never enables injector-specific trace options; the exec path
+// mirrors the existing spawn attach/continuation sequence so the parked service
+// resumes cleanly after its registers are restored.
+bool native_zygote::isolate(pid_t pid, bool at_exec) {
+    if (pid <= 1) return false;
+    bool success = false;
+    bool detached = false;
+    if (ptrace(PTRACE_SEIZE, pid, 0, at_exec ? PTRACE_O_EXITKILL : 0) == 0) {
+        int status = 0;
+        if ((at_exec || ptrace(PTRACE_INTERRUPT, pid, 0, 0) == 0) &&
+            wait_for_process(pid, &status) && WIFSTOPPED(status)) {
+            const bool expected = STOPPED_WITH(at_exec ? SIGSTOP : SIGTRAP, PTRACE_EVENT_STOP);
+            if (expected) {
+                success = isolate_stopped(pid, at_exec);
+                if (!at_exec) {
+                    if (ptrace(PTRACE_DETACH, pid, 0, 0) == -1) {
+                        PLOGE("detach native zygote %d", pid);
+                        success = false;
+                    }
+                    detached = true;
+                } else if (success) {
+                    // Complete the same SIGSTOP/SIGCONT handshake used by the existing
+                    // spawn injector after it restores the entry registers.
+                    if (kill(pid, SIGCONT) == -1) {
+                        PLOGE("resume native zygote %d", pid);
+                    } else if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
+                        PLOGE("continue native zygote %d", pid);
+                    } else if (!wait_for_process(pid, &status) ||
+                               !STOPPED_WITH(SIGTRAP, PTRACE_EVENT_STOP)) {
+                        LOGE("native zygote %d missed the seize continuation stop", pid);
+                    } else if (ptrace(PTRACE_CONT, pid, 0, 0) == -1) {
+                        PLOGE("continue native zygote %d after seize", pid);
+                    } else if (!wait_for_process(pid, &status) ||
+                               !STOPPED_WITH(SIGCONT, 0)) {
+                        LOGE("native zygote %d missed the SIGCONT continuation stop", pid);
+                    } else if (ptrace(PTRACE_SYSCALL, pid, 0, 0) == -1) {
+                        PLOGE("step native zygote %d before detach", pid);
+                    } else if (!wait_for_process(pid, &status)) {
+                        LOGE("native zygote %d failed its detach syscall stop", pid);
+                    } else if (ptrace(PTRACE_DETACH, pid, 0, SIGCONT) == -1) {
+                        PLOGE("detach native zygote %d", pid);
+                    } else {
+                        detached = true;
+                    }
+                    if (!detached) success = false;
+                }
+            } else {
+                const int sig = WPTEVENT(status) == 0 ? WSTOPSIG(status) : 0;
+                if (ptrace(PTRACE_DETACH, pid, 0, sig) == -1) success = false;
+                detached = true;
+            }
+        }
+    }
+    if (!detached) {
+        if (ptrace(PTRACE_DETACH, pid, 0, at_exec ? SIGCONT : 0) == -1) {
+            PLOGE("fallback detach native zygote %d", pid);
+        }
+    }
+    // A boot-time target was parked in a SIGSTOP group-stop. Always release
+    // that stop explicitly, even if detach could not carry the signal.
+    if (at_exec && kill(pid, SIGCONT) == -1) {
+        PLOGE("release native zygote %d", pid);
+    }
+    if (!success) LOGW("native zygote mount isolation incomplete");
+    return success;
 }
 
 /**
@@ -491,12 +595,7 @@ static bool wait_for_process(int pid, int *status) {
 static bool perform_injection(int pid, TraceMode mode, bool *hooked) {
     std::string lib_path = zygiskd::GetTmpPath();
     lib_path += "/lib" LP_SELECT("", "64") "/libzygisk.so";
-    bool process_started = mode == TraceMode::STANDALONE || mode == TraceMode::SYSTEM_SERVER;
-
-    if (process_started) {
-        return inject_after_start(pid, lib_path.c_str(), mode, hooked);
-    }
-    return inject_before_start(pid, lib_path.c_str(), mode, hooked);
+    return run_injector(pid, lib_path.c_str(), mode, hooked);
 }
 
 // The injector scrubs task->ptrace_message with a seccomp event, which the kernel raises only

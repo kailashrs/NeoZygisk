@@ -1,3 +1,4 @@
+#include <sys/stat.h>
 #include <sys/sysmacros.h>  // For makedev
 #include <sys/types.h>
 
@@ -12,6 +13,7 @@
 
 #include "logging.hpp"
 #include "module.hpp"
+#include "mount_privacy.hpp"
 #include "zygisk.hpp"
 
 static bool starts_with(const std::string& str, const std::string& prefix) {
@@ -32,11 +34,12 @@ std::vector<mount_info> parse_mount_info(const char* pid) {
     std::vector<mount_info> result;
     std::string line;
     while (std::getline(file, line)) {
+        if (file.eof()) return {};  // Truncated final record.
         // The " - " separator is the only guaranteed, unambiguous delimiter on a valid line.
         size_t separator_pos = line.find(" - ");
         if (separator_pos == std::string::npos) {
             LOGE("malformed line (no ' - ' separator): %s", line.c_str());
-            continue;
+            return {};
         }
 
         // Split the line into the part before the separator and the part after.
@@ -51,7 +54,7 @@ std::vector<mount_info> parse_mount_info(const char* pid) {
         p1_ss >> info.id >> info.parent >> device_str >> info.root >> info.target;
         if (p1_ss.fail()) {
             LOGE("malformed line (failed parsing first section): %s", line.c_str());
-            continue;
+            return {};
         }
 
         // 2. Parse the "major:minor" string.
@@ -59,7 +62,7 @@ std::vector<mount_info> parse_mount_info(const char* pid) {
         unsigned int maj = 0, min = 0;
         if (sscanf(device_str.c_str(), "%u:%u", &maj, &min) != 2) {
             LOGE("malformed line (invalid device format): %s", line.c_str());
-            continue;
+            return {};
         }
         info.device = makedev(maj, min);
 
@@ -76,7 +79,7 @@ std::vector<mount_info> parse_mount_info(const char* pid) {
         p2_ss >> info.type >> info.source;
         if (p2_ss.fail()) {
             LOGE("malformed line (failed parsing type/source): %s", line.c_str());
-            continue;
+            return {};
         }
 
         // 5. The remainder of the second part is the fs_options.
@@ -89,13 +92,36 @@ std::vector<mount_info> parse_mount_info(const char* pid) {
         info.raw_info = line;
         result.push_back(std::move(info));
     }
+    if (file.bad() || !file.eof()) return {};
     return result;
 }
 
-std::vector<mount_info> check_zygote_traces(uint32_t info_flags) {
+static bool private_mount_namespace(const std::vector<mount_info>& mounts) {
+    struct stat current{}, init{};
+    if (stat("/proc/thread-self/ns/mnt", &current) == -1 ||
+        stat("/proc/1/ns/mnt", &init) == -1) {
+        PLOGE("check zygote mount namespace");
+        return false;
+    }
+    if (current.st_dev == init.st_dev && current.st_ino == init.st_ino) return false;
+
+    // A distinct namespace can still share propagation with init. Check the entire
+    // tree, including parents of detach targets. vfs_options includes the optional
+    // mountinfo fields after the options word. Require a private tree, and leave
+    // propagation unchanged if we encounter an unknown field.
+    bool root = false;
+    for (const auto& mount : mounts) {
+        if (mount.target == "/") root = true;
+        if (!private_mount_options(mount.vfs_options)) return false;
+    }
+    return root;
+}
+
+std::vector<mount_info> check_zygote_traces(uint32_t info_flags, bool& private_mounts) {
     std::vector<mount_info> traces;
 
-    auto mount_infos = parse_mount_info("self");
+    private_mounts = false;
+    auto mount_infos = parse_mount_info("thread-self");
     if (mount_infos.empty()) {
         // This is not an error if the parsing simply found no mounts.
         // It could be an error if parsing failed, which is logged in the function itself.
@@ -143,6 +169,13 @@ std::vector<mount_info> check_zygote_traces(uint32_t info_flags) {
 
     if (traces.empty()) {
         LOGV("no relevant mount points found to unmount.");
+        return traces;
+    }
+
+    // Retain the list on refusal so the next fork doesn't retry the same unsafe detach.
+    private_mounts = private_mount_namespace(mount_infos);
+    if (!private_mounts) {
+        LOGW("skipping direct unmount: cannot confirm a private zygote mount namespace");
         return traces;
     }
 
