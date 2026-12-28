@@ -166,15 +166,16 @@ impl MountNamespaceManager {
 
     /// Isolates the cache helper before unmounting anything in its copy.
     fn clean_mount_namespace() -> Result<()> {
-        // NEWNS copies shared peer groups. Break propagation on every submount
-        // before any detach can reach the source namespace or its peers.
+        // NEWNS copies the source namespace's propagation tree. Make the copy a
+        // slave so later mounts from the source (such as storage/FUSE mounts)
+        // still propagate in, while detaches in this copy cannot propagate back.
         unsafe {
             rustix_thread::unshare_unsafe(rustix_thread::UnshareFlags::NEWNS)?;
             if libc::mount(
                 std::ptr::null(),
                 c"/".as_ptr(),
                 std::ptr::null(),
-                libc::MS_REC | libc::MS_PRIVATE,
+                libc::MS_REC | libc::MS_SLAVE,
                 std::ptr::null(),
             ) == -1
             {
